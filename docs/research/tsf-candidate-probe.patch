@@ -1,0 +1,309 @@
+diff --git a/CandidateLab.cpp b/CandidateLab.cpp
+new file mode 100644
+index 0000000..7cf4c2c
+--- /dev/null
++++ b/CandidateLab.cpp
+@@ -0,0 +1,152 @@
++
++#include "private.h"
++#include <wchar.h>
++
++static FILE* trace;
++static DWORD sinkCookie = TF_INVALID_COOKIE;
++static ITfSource* sinkSource;
++static ITfUIElementMgr* uiManager;
++
++class CandidateSink final : public ITfUIElementSink {
++ public:
++  STDMETHODIMP QueryInterface(REFIID iid, void** object) override {
++    *object = nullptr;
++    if (iid != IID_IUnknown && iid != IID_ITfUIElementSink)
++      return E_NOINTERFACE;
++    *object = static_cast<ITfUIElementSink*>(this);
++    AddRef();
++    return S_OK;
++  }
++
++  STDMETHODIMP_(ULONG) AddRef() override { return ++references; }
++  STDMETHODIMP_(ULONG) Release() override { return --references; }
++
++  STDMETHODIMP BeginUIElement(DWORD id, BOOL* show) override {
++    *show = GetEnvironmentVariableW(L"WEASEL_LAB_POPUP", nullptr, 0) != 0;
++    fprintf(trace, "shell popup allowed=%d\n", *show != FALSE);
++    Report("begin", id);
++    return S_OK;
++  }
++
++  STDMETHODIMP UpdateUIElement(DWORD id) override {
++    Report("update", id);
++    return S_OK;
++  }
++
++  STDMETHODIMP EndUIElement(DWORD id) override {
++    fprintf(trace, "end id=%lu\n", id);
++    return S_OK;
++  }
++
++ private:
++  ULONG references = 1;
++
++  void Report(const char* event, DWORD id) {
++    ITfUIElement* element = nullptr;
++    ITfCandidateListUIElement* candidates = nullptr;
++    UINT count = 0;
++    HRESULT hr = uiManager->GetUIElement(id, &element);
++    if (SUCCEEDED(hr)) {
++      hr = element->QueryInterface(IID_PPV_ARGS(&candidates));
++      if (SUCCEEDED(hr)) {
++        hr = candidates->GetCount(&count);
++        candidates->Release();
++      }
++      element->Release();
++    }
++    fprintf(trace, "%s id=%lu count=%u hr=%08lX\n", event, id, count,
++            static_cast<unsigned long>(hr));
++  }
++};
++
++static CandidateSink candidateSink;
++
++bool InitCandidateLab(ITfThreadMgr* threadManager, TfClientId* clientId) {
++  if (fopen_s(&trace, "extent.trace", "w") != 0)
++    return false;
++  setvbuf(trace, nullptr, _IONBF, 0);
++
++  HRESULT hr = threadManager->QueryInterface(IID_PPV_ARGS(&uiManager));
++  if (SUCCEEDED(hr))
++    hr = threadManager->QueryInterface(IID_PPV_ARGS(&sinkSource));
++  if (SUCCEEDED(hr)) {
++    hr = sinkSource->AdviseSink(IID_ITfUIElementSink, &candidateSink,
++                               &sinkCookie);
++  }
++  if (SUCCEEDED(hr)) {
++    ITfThreadMgrEx* extended = nullptr;
++    hr = threadManager->QueryInterface(IID_PPV_ARGS(&extended));
++    if (SUCCEEDED(hr)) {
++      hr = extended->ActivateEx(clientId, TF_TMAE_UIELEMENTENABLEDONLY);
++      extended->Release();
++    }
++  }
++  fprintf(trace, "activate hr=%08lX\n", static_cast<unsigned long>(hr));
++  return SUCCEEDED(hr);
++}
++
++void CloseCandidateLab() {
++  if (sinkSource) {
++    if (sinkCookie != TF_INVALID_COOKIE)
++      sinkSource->UnadviseSink(sinkCookie);
++    sinkSource->Release();
++  }
++  if (uiManager)
++    uiManager->Release();
++  if (trace)
++    fclose(trace);
++}
++
++HRESULT CandidateLabExtent(RECT* bounds, BOOL* clipped, bool* overridden) {
++  wchar_t mode[32]{};
++  GetEnvironmentVariableW(L"WEASEL_LAB_EXTENT", mode, ARRAYSIZE(mode));
++  *overridden = wcscmp(mode, L"valid") != 0;
++  if (wcscmp(mode, L"zero") == 0) {
++    *bounds = RECT{};
++    *clipped = TRUE;
++    fprintf(trace, "extent zero\n");
++    return S_OK;
++  }
++  if (*overridden) {
++    fprintf(trace, "extent unavailable\n");
++    return TS_E_NOLAYOUT;
++  }
++  fprintf(trace, "extent from store\n");
++  return S_OK;
++}
++
++
++void RecordLabKeys(UINT index, HRESULT hr, BOOL handled) {
++  fprintf(trace, "key index=%u hr=%08lX handled=%d\n", index,
++          static_cast<unsigned long>(hr), static_cast<int>(handled));
++}
++
++void RecordLabText(bool matches) {
++  fprintf(trace, "private dll loaded=%d\n", GetModuleHandleW(L"weasel-test.dll") != nullptr);
++  fprintf(trace, "editor has test phrase=%d\n", static_cast<int>(matches));
++}
++
++
++void RecordLabCandidateState() {
++  IEnumTfUIElements* elements = nullptr;
++  if (FAILED(uiManager->EnumUIElements(&elements)))
++    return;
++
++  ITfUIElement* element = nullptr;
++  while (elements->Next(1, &element, nullptr) == S_OK) {
++    ITfCandidateListUIElement* candidates = nullptr;
++    if (SUCCEEDED(element->QueryInterface(IID_PPV_ARGS(&candidates)))) {
++      BOOL shown = FALSE;
++      UINT count = 0;
++      if (SUCCEEDED(candidates->GetCount(&count)) &&
++          SUCCEEDED(element->IsShown(&shown))) {
++        fprintf(trace, "before commit count=%u popup=%d\n", count,
++                static_cast<int>(shown != FALSE));
++      }
++      candidates->Release();
++    }
++    element->Release();
++  }
++  elements->Release();
++}
++
+diff --git a/TextInputCtrl.h b/TextInputCtrl.h
+index 8e64e35..70e601f 100644
+--- a/TextInputCtrl.h
++++ b/TextInputCtrl.h
+@@ -1,3 +1,4 @@
++#include <wchar.h>
+ #pragma once
+ #include "TextEditor.h"
+ 
+@@ -10,6 +11,12 @@
+ class CTextInputCtrl
+ {
+ public:
++
++    bool MatchesTestPhrase() {
++        return _editor.GetTextLength() == 2 &&
++               wmemcmp(_editor.GetTextBuffer(), L"\u4f60\u597d", 2) == 0;
++    }
++
+     CTextInputCtrl() 
+     {
+         _hwnd = NULL;
+diff --git a/TextStore.cpp b/TextStore.cpp
+index d7f79a1..06c022b 100644
+--- a/TextStore.cpp
++++ b/TextStore.cpp
+@@ -378,8 +378,13 @@ STDAPI CTextStore::GetACPFromPoint(TsViewCookie vcView, const POINT *pt, DWORD d
+ //
+ //----------------------------------------------------------------------------
+ 
++HRESULT CandidateLabExtent(RECT* bounds, BOOL* clipped, bool* overridden);
++
+ STDAPI CTextStore::GetTextExt(TsViewCookie vcView, LONG acpStart, LONG acpEnd, RECT *prc, BOOL *pfClipped)
+ {
++    bool overridden = false;
++    const HRESULT result = CandidateLabExtent(prc, pfClipped, &overridden);
++    if (overridden) return result;
+     RECT rcStart;
+     RECT rcEnd;
+ 
+diff --git a/TsfPad.cpp b/TsfPad.cpp
+index 7af1fdf..98394a2 100644
+--- a/TsfPad.cpp
++++ b/TsfPad.cpp
+@@ -4,6 +4,12 @@
+ #include "private.h"
+ #include "TsfPad.h"
+ #include "TextInputCtrl.h"
++bool InitCandidateLab(ITfThreadMgr* threadManager, TfClientId* clientId);
++void CloseCandidateLab();
++void RecordLabKeys(UINT index, HRESULT hr, BOOL handled);
++void RecordLabText(bool matches);
++void RecordLabCandidateState();
++
+ #define MAX_LOADSTRING 100
+ 
+ // Global Variables:
+@@ -47,7 +53,7 @@ int APIENTRY MyWinMain(HINSTANCE hInstance,
+         goto Exit;
+     }
+ 
+-    if (FAILED(g_pThreadMgr->Activate(&g_TfClientId)))
++    if (!InitCandidateLab(g_pThreadMgr, &g_TfClientId))
+     {
+         goto Exit;
+     }
+@@ -81,6 +87,7 @@ int APIENTRY MyWinMain(HINSTANCE hInstance,
+     g_pThreadMgr->Deactivate();
+ 
+ Exit:
++    CloseCandidateLab();
+     if (g_pThreadMgr)
+     {
+         g_pThreadMgr->Release();
+@@ -138,6 +145,7 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
+       return FALSE;
+    }
+ 
++   SetWindowTextW(g_hwnd, L"Weasel TSF Candidate Lab");
+    g_pTextInputCtrl = new CTextInputCtrl();
+    if (!g_pTextInputCtrl)
+    {
+@@ -153,6 +161,7 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
+    ShowWindow(g_pTextInputCtrl->GetWnd(), SW_SHOW);
+    SetFocus(g_pTextInputCtrl->GetWnd());
+ 
++   if (GetEnvironmentVariableW(L"WEASEL_LAB_AUTOTYPE", nullptr, 0)) SetTimer(g_hwnd, 23, 160, nullptr);
+    return TRUE;
+ }
+ 
+@@ -170,7 +179,36 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
+ 
+ 	switch (message) 
+ 	{
+-	case WM_COMMAND:
++	
++    case WM_TIMER:
++    {
++        static const UINT keys[] = {'N', 'I', 'H', 'A', 'O', VK_SPACE};
++        static unsigned index = 0;
++        if (index == ARRAYSIZE(keys)) {
++            KillTimer(hWnd, 23);
++            RecordLabText(g_pTextInputCtrl->MatchesTestPhrase());
++            DestroyWindow(hWnd);
++            return 0;
++        }
++        if (index == ARRAYSIZE(keys) - 1)
++            RecordLabCandidateState();
++        const UINT key = keys[index];
++        const LPARAM bits = (MapVirtualKeyW(key, MAPVK_VK_TO_VSC) << 16) | 1;
++        BOOL handled = FALSE;
++        HRESULT hr = g_pKeystrokeMgr->TestKeyDown(key, bits, &handled);
++        if (SUCCEEDED(hr) && handled)
++            hr = g_pKeystrokeMgr->KeyDown(key, bits, &handled);
++        RecordLabKeys(index, hr, handled);
++        BOOL handledUp = FALSE;
++        const LPARAM released = bits | 0xc0000000;
++        if (SUCCEEDED(g_pKeystrokeMgr->TestKeyUp(key, released, &handledUp)) &&
++            handledUp)
++            g_pKeystrokeMgr->KeyUp(key, released, &handledUp);
++        ++index;
++        return 0;
++    }
++
++    case WM_COMMAND:
+ 		wmId    = LOWORD(wParam); 
+ 		wmEvent = HIWORD(wParam); 
+ 		// Parse the menu selections:
+@@ -233,7 +271,8 @@ LRESULT CALLBACK About(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
+         case WM_INITDIALOG:
+ 		    return TRUE;
+ 
+-	    case WM_COMMAND:
++	    
++    case WM_COMMAND:
+ 		    if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL) 
+ 		    {
+ 			    EndDialog(hDlg, LOWORD(wParam));
+diff --git a/weasel-test.manifest b/weasel-test.manifest
+new file mode 100644
+index 0000000..38d005f
+--- /dev/null
++++ b/weasel-test.manifest
+@@ -0,0 +1,7 @@
++<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
++<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
++  <assemblyIdentity type="win32" name="Rime.Weasel.TsfCandidateLab" version="1.0.0.0" processorArchitecture="amd64" />
++  <file name="weasel-test.dll">
++    <comClass clsid="{A3F4CDED-B1E9-41EE-9CA6-7B4D0DE6CB0A}" threadingModel="Apartment" />
++  </file>
++</assembly>

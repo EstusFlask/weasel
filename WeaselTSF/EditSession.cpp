@@ -60,9 +60,11 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
   if (ok && _IsComposing() && !compositionEnded)
     _UpdateCompositionWindow(_pEditSessionContext);
 
-  // Wait for the current composition's real text extent before painting new
-  // candidates. This avoids one frame at the previous caret position.
-  if (!(_status.composing && _IsComposing())) {
+  // The host can read candidates before the text extent is available.
+  // The Weasel popup still waits for a valid caret position before painting.
+  if (ok && _status.composing && _cand->IsCandidateUIManagedByHost()) {
+    _FlushPendingUI();
+  } else if (!(_status.composing && _IsComposing())) {
     _UpdateUI(*context, _status);
   }
 
